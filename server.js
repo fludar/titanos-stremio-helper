@@ -141,13 +141,16 @@ function handleReadyTorrent(torrent, req, res, fileIdx = null) {
         const pieceLength = torrent.pieceLength;
         const startPiece = Math.floor(videoFile.offset / pieceLength);
         const lastFilePiece = Math.floor((videoFile.offset + videoFile.length - 1) / pieceLength);
-        const endPiece = Math.min(lastFilePiece, startPiece + 32);
+
+        const headCount = Math.max(1, Math.min(4, Math.ceil((8 * 1024 * 1024) / pieceLength)));
+        const endPiece = Math.min(lastFilePiece, startPiece + headCount - 1);
 
         if (startPiece <= endPiece && endPiece < torrent.pieces.length) {
             torrent.critical(startPiece, endPiece);
         }
-        
-        const tailStartPiece = Math.max(startPiece, lastFilePiece - 8);
+
+        const tailCount = pieceLength < 2 * 1024 * 1024 ? 2 : 1;
+        const tailStartPiece = Math.max(startPiece, lastFilePiece - tailCount + 1);
         if (tailStartPiece <= lastFilePiece && lastFilePiece < torrent.pieces.length) {
             torrent.critical(tailStartPiece, lastFilePiece);
         }
