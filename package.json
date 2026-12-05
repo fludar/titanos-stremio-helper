@@ -1,7 +1,14 @@
 {
+  "name": "titanos-stremio-helper",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "index.js",
   "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "pump": "^3.0.2",
+    "range-parser": "^1.2.1",
     "stremio-addon-sdk": "^1.6.10",
-    "webtorrent": "^2.8.4",
-    "webtorrent-hybrid": "^5.0.2"
+    "webtorrent": "^2.8.4"
   }
 }

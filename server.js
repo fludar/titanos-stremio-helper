@@ -7,7 +7,7 @@ import pump from 'pump';
 const app = express();
 app.use(cors());
 
-const client = new WebTorrent({ 
+const client = new WebTorrent({
     dht: true,
     maxConns: 100,
     downloadLimit: -1,
@@ -15,153 +15,201 @@ const client = new WebTorrent({
 });
 client.on('error', (e) => console.error('WebTorrent error:', e));
 
+// Tracks open HTTP video connections per infoHash so we never destroy an active stream
+const activeStreams = new Map();
+
+function cleanupIdleTorrents(keepInfoHash) {
+    for (const torrent of client.torrents) {
+        if (torrent.infoHash === keepInfoHash) continue;
+        if ((activeStreams.get(torrent.infoHash) || 0) > 0) continue;
+
+        console.log(`Cleaning up idle torrent: ${torrent.name || torrent.infoHash}`);
+        torrent.destroy({ destroyStore: true }, (err) => {
+            if (err) console.error('Error destroying idle torrent:', err);
+        });
+    }
+}
+
+function trackStream(infoHash, res) {
+    activeStreams.set(infoHash, (activeStreams.get(infoHash) || 0) + 1);
+    let cleaned = false;
+
+    const decrement = () => {
+        if (cleaned) return;
+        cleaned = true;
+        const remaining = (activeStreams.get(infoHash) || 1) - 1;
+        if (remaining <= 0) activeStreams.delete(infoHash);
+        else activeStreams.set(infoHash, remaining);
+    };
+
+    res.once('close', decrement);
+    res.once('finish', decrement);
+}
+
 app.get('/stream', (req, res) => {
     const magnetURI = req.query.torrent;
-    
+
     if (!magnetURI || !magnetURI.startsWith('magnet:')) {
         return res.status(400).send('Missing or invalid magnet URI');
     }
-
-    console.log(`Stream request received`);
 
     const infoHashMatch = magnetURI.match(/btih:([a-f0-9]{40}|[A-Z2-7]{32})/i);
     if (!infoHashMatch) {
         return res.status(400).send('Invalid magnet URI');
     }
-    
+
+    const rawIdx = req.query.fileIdx;
+    const parsedIdx = rawIdx !== undefined ? Number(rawIdx) : null;
+    const fileIdx = Number.isInteger(parsedIdx) && parsedIdx >= 0 ? parsedIdx : null;
+
     const infoHash = infoHashMatch[1].toLowerCase();
+    cleanupIdleTorrents(infoHash);
+
     const existingTorrent = client.torrents.find(t => t.infoHash === infoHash);
-    
+
     if (existingTorrent && existingTorrent.ready) {
-        console.log(`Torrent exists, streaming immediately`);
-        return streamFile(existingTorrent, req, res);
+        console.log(`Torrent exists, streaming (fileIdx=${fileIdx ?? 'auto'})`);
+        return handleReadyTorrent(existingTorrent, req, res, fileIdx);
     }
 
     if (existingTorrent && !existingTorrent.ready) {
-        console.log(`Torrent exists, waiting for metadata...`);
-        existingTorrent.once('ready', () => {
-            handleReadyTorrent(existingTorrent, req, res);
-        });
+        console.log('Torrent exists, waiting for metadata...');
+        const onReady = () => handleReadyTorrent(existingTorrent, req, res, fileIdx);
+        existingTorrent.once('ready', onReady);
+        req.once('close', () => existingTorrent.removeListener('ready', onReady));
         return;
     }
 
-    console.log(`Adding torrent...`);
-    
-    client.add(magnetURI, (torrent) => {
-        console.log(`Torrent added, checking if ready...`);
-      
-        if (torrent.ready) {
-            console.log(`Already ready! Streaming now`);
-            handleReadyTorrent(torrent, req, res);
-        } else {
-            console.log(`Not ready yet, waiting for metadata...`);
-            torrent.once('ready', () => {
-                handleReadyTorrent(torrent, req, res);
-            });
-        }
+    console.log(`Adding torrent (fileIdx=${fileIdx ?? 'auto'})...`);
 
+    client.add(magnetURI, (torrent) => {
         torrent.on('error', (err) => {
             console.error('Torrent error:', err);
             if (!res.headersSent) {
                 res.status(500).send('Torrent error: ' + err.message);
             }
         });
+
+        handleReadyTorrent(torrent, req, res, fileIdx);
     });
 });
 
-function handleReadyTorrent(torrent, req, res) {
-    console.log(`METADATA READY - ${torrent.files.length} files`);
-    
-    const videoFile = selectVideoFile(torrent);
-    if (!videoFile) {
-        console.error('No video file found');
-        if (!res.headersSent) {
-            return res.status(404).send('No video file found');
-        }
+function handleReadyTorrent(torrent, req, res, fileIdx = null) {
+    if (req.destroyed || res.writableEnded || res.headersSent) {
         return;
     }
 
-    console.log(`Selected: ${videoFile.name} (${(videoFile.length / 1024 / 1024).toFixed(2)} MB)`);
-    
-    videoFile.select();
-    
-    const pieceLength = torrent.pieceLength;
-    const startPiece = Math.floor(videoFile.offset / pieceLength);
-    const criticalPieces = Math.min(64, Math.ceil(torrent.pieces.length * 0.1));
-    
-    for (let i = startPiece; i < startPiece + criticalPieces; i++) {
-        if (i < torrent.pieces.length) {
-            torrent.critical(i, i + 1);
-        }
+    const videoFile = selectVideoFile(torrent, fileIdx);
+    if (!videoFile) {
+        console.error('No video file found');
+        return res.status(404).send('No video file found');
     }
-    
-    console.log(`Prioritized ${criticalPieces} pieces (from piece ${startPiece})`);
-    console.log(`Progress: ${(torrent.progress * 100).toFixed(2)}%, Peers: ${torrent.numPeers}, Speed: ${(torrent.downloadSpeed / 1024).toFixed(0)} KB/s`);
 
-    // STREAM IMMEDIATELY
-    console.log(`STREAMING NOW`);
-    streamFile(torrent, req, res);
+    const selectedIdx = torrent.files.indexOf(videoFile);
+
+    // Only change file selection / critical pieces when first opening or switching episodes
+    if (torrent._activeFileIdx !== selectedIdx) {
+        console.log(`Selected [${selectedIdx}]: ${videoFile.name} (${(videoFile.length / 1024 / 1024).toFixed(2)} MB)`);
+
+        torrent.files.forEach(f => f.deselect());
+        videoFile.select();
+        torrent._activeFileIdx = selectedIdx;
+
+        const pieceLength = torrent.pieceLength;
+        const startPiece = Math.floor(videoFile.offset / pieceLength);
+        const lastFilePiece = Math.floor((videoFile.offset + videoFile.length - 1) / pieceLength);
+        const endPiece = Math.min(lastFilePiece, startPiece + 32);
+
+        if (startPiece <= endPiece && endPiece < torrent.pieces.length) {
+            torrent.critical(startPiece, endPiece);
+        }
+
+        console.log(`Prioritized pieces ${startPiece}-${endPiece} | Peers: ${torrent.numPeers}`);
+    }
+
+    streamFile(torrent, videoFile, req, res);
 }
 
-function selectVideoFile(torrent) {
+function selectVideoFile(torrent, fileIdx = null) {
+    if (Number.isInteger(fileIdx) && fileIdx >= 0 && fileIdx < torrent.files.length) {
+        return torrent.files[fileIdx];
+    }
+
     const videoExts = ['.mp4', '.mkv', '.avi', '.mov', '.webm', '.m4v', '.flv', '.wmv', '.ts', '.m2ts'];
-    
-    const videoFiles = torrent.files.filter(f => 
+    const videoFiles = torrent.files.filter(f =>
         videoExts.some(ext => f.name.toLowerCase().endsWith(ext))
     );
-    
+
     if (videoFiles.length > 0) {
         return videoFiles.reduce((a, b) => a.length > b.length ? a : b);
     }
-    
+
     return torrent.files.reduce((a, b) => a.length > b.length ? a : b);
 }
 
-function streamFile(torrent, req, res) {
-    if (res.headersSent) {
-        console.log('Response already sent, aborting');
-        return;
-    }
+function getMimeType(filename) {
+    const lower = filename.toLowerCase();
+    if (lower.endsWith('.mkv')) return 'video/x-matroska';
+    if (lower.endsWith('.webm')) return 'video/webm';
+    if (lower.endsWith('.avi')) return 'video/x-msvideo';
+    if (lower.endsWith('.mov')) return 'video/quicktime';
+    if (lower.endsWith('.ts') || lower.endsWith('.m2ts')) return 'video/mp2t';
+    return 'video/mp4';
+}
 
-    const file = selectVideoFile(torrent);
-    
-    if (!file) {
-        return res.status(404).send('No file found');
-    }
+function streamFile(torrent, file, req, res) {
+    if (res.headersSent) return;
 
-    console.log(`Streaming: ${file.name}`);
+    const contentType = getMimeType(file.name);
+
+    if (req.method === 'HEAD') {
+        res.writeHead(200, {
+            'Content-Length': file.length,
+            'Accept-Ranges': 'bytes',
+            'Content-Type': contentType
+        });
+        return res.end();
+    }
 
     const range = req.headers.range;
-    
+    trackStream(torrent.infoHash, res);
+
     if (range) {
         const ranges = rangeParser(file.length, range);
-        
+
         if (ranges === -1 || ranges === -2 || !ranges.length) {
             return res.status(416).send('Range Not Satisfiable');
         }
 
         const { start, end } = ranges[0];
-        
-        console.log(`  Range request: ${start}-${end}`);
-        
+        console.log(`Streaming ${file.name} [${start}-${end}]`);
+
         res.writeHead(206, {
             'Content-Range': `bytes ${start}-${end}/${file.length}`,
             'Accept-Ranges': 'bytes',
             'Content-Length': end - start + 1,
-            'Content-Type': 'video/mp4'
+            'Content-Type': contentType
         });
 
-        pump(file.createReadStream({ start, end }), res);
+        pump(file.createReadStream({ start, end }), res, (err) => {
+            if (err && err.message !== 'premature close') {
+                console.error('Stream error:', err.message);
+            }
+        });
     } else {
-        console.log(`  Full file request`);
-        
+        console.log(`Streaming ${file.name} [full]`);
+
         res.writeHead(200, {
             'Content-Length': file.length,
             'Accept-Ranges': 'bytes',
-            'Content-Type': 'video/mp4'
+            'Content-Type': contentType
         });
 
-        pump(file.createReadStream(), res);
+        pump(file.createReadStream(), res, (err) => {
+            if (err && err.message !== 'premature close') {
+                console.error('Stream error:', err.message);
+            }
+        });
     }
 }
 
@@ -178,7 +226,7 @@ app.get('/status', (req, res) => {
 
     const infoHash = infoHashMatch[1].toLowerCase();
     const torrent = client.torrents.find(t => t.infoHash === infoHash);
-    
+
     if (!torrent) {
         return res.json({ exists: false });
     }
@@ -188,12 +236,17 @@ app.get('/status', (req, res) => {
         infoHash: torrent.infoHash,
         name: torrent.name,
         ready: torrent.ready,
+        activeStreams: activeStreams.get(torrent.infoHash) || 0,
         progress: (torrent.progress * 100).toFixed(2) + '%',
         downloadSpeed: (torrent.downloadSpeed / 1024 / 1024).toFixed(2) + ' MB/s',
         uploadSpeed: (torrent.uploadSpeed / 1024 / 1024).toFixed(2) + ' MB/s',
         downloaded: (torrent.downloaded / 1024 / 1024).toFixed(2) + ' MB',
         peers: torrent.numPeers,
-        files: torrent.files.map(f => ({ name: f.name, size: (f.length / 1024 / 1024).toFixed(2) + ' MB' }))
+        files: torrent.files.map((f, i) => ({
+            idx: i,
+            name: f.name,
+            size: (f.length / 1024 / 1024).toFixed(2) + ' MB'
+        }))
     });
 });
 
@@ -202,6 +255,7 @@ app.get('/torrents', (req, res) => {
         infoHash: t.infoHash,
         name: t.name,
         ready: t.ready,
+        activeStreams: activeStreams.get(t.infoHash) || 0,
         progress: (t.progress * 100).toFixed(2) + '%',
         peers: t.numPeers,
         downloadSpeed: (t.downloadSpeed / 1024 / 1024).toFixed(2) + ' MB/s'
