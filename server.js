@@ -282,9 +282,11 @@ app.get('/torrents', (req, res) => {
     res.json(client.torrents.map(t => ({
         infoHash: t.infoHash,
         name: t.name,
+        selectedFile: t._activeFileIdx != null ? t.files[t._activeFileIdx]?.name : null,
         ready: t.ready,
         activeStreams: activeStreams.get(t.infoHash) || 0,
         progress: (t.progress * 100).toFixed(2) + '%',
+        downloaded: (t.downloaded / 1024 / 1024).toFixed(2) + ' MB',
         peers: t.numPeers,
         downloadSpeed: (t.downloadSpeed / 1024 / 1024).toFixed(2) + ' MB/s'
     })));
