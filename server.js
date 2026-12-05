@@ -146,8 +146,13 @@ function handleReadyTorrent(torrent, req, res, fileIdx = null) {
         if (startPiece <= endPiece && endPiece < torrent.pieces.length) {
             torrent.critical(startPiece, endPiece);
         }
+        
+        const tailStartPiece = Math.max(startPiece, lastFilePiece - 8);
+        if (tailStartPiece <= lastFilePiece && lastFilePiece < torrent.pieces.length) {
+            torrent.critical(tailStartPiece, lastFilePiece);
+        }
 
-        console.log(`Prioritized pieces ${startPiece}-${endPiece} | Peers: ${torrent.numPeers}`);
+        console.log(`Prioritized pieces ${startPiece}-${endPiece} & ${tailStartPiece}-${lastFilePiece} | Peers: ${torrent.numPeers}`);
     }
 
     streamFile(torrent, videoFile, req, res);

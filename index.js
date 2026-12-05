@@ -32,7 +32,10 @@ async function handleShutdown() {
     shuttingDown = true;
 
     addonHttpServer.close();
+    addonHttpServer.closeAllConnections?.();
     streamHttpServer.close();
+    streamHttpServer.closeAllConnections?.();
+
     await shutdownStreamServer();
     process.exit(0);
 }
