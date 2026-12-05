@@ -1,3 +1,6 @@
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import WebTorrent from 'webtorrent';
 import express from 'express';
 import cors from 'cors';
@@ -7,6 +10,20 @@ import pump from 'pump';
 const app = express();
 app.use(cors());
 
+const CACHE_DIR = path.join(os.tmpdir(), 'titanos-stremio-cache');
+
+function resetCacheDir() {
+    try {
+        fs.rmSync(CACHE_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        fs.mkdirSync(CACHE_DIR, { recursive: true });
+    } catch (err) {
+        console.error('Cache dir cleanup warning:', err.message);
+    }
+}
+
+// Wipe any stale leftovers from a previous crash on startup
+resetCacheDir();
+
 const client = new WebTorrent({
     dht: true,
     maxConns: 100,
@@ -15,8 +32,8 @@ const client = new WebTorrent({
 });
 client.on('error', (e) => console.error('WebTorrent error:', e));
 
-// Tracks open HTTP video connections per infoHash so we never destroy an active stream
 const activeStreams = new Map();
+let latestInfoHash = null;
 
 function cleanupIdleTorrents(keepInfoHash) {
     for (const torrent of client.torrents) {
@@ -38,8 +55,14 @@ function trackStream(infoHash, res) {
         if (cleaned) return;
         cleaned = true;
         const remaining = (activeStreams.get(infoHash) || 1) - 1;
-        if (remaining <= 0) activeStreams.delete(infoHash);
-        else activeStreams.set(infoHash, remaining);
+        if (remaining <= 0) {
+            activeStreams.delete(infoHash);
+            if (infoHash !== latestInfoHash) {
+                cleanupIdleTorrents(latestInfoHash);
+            }
+        } else {
+            activeStreams.set(infoHash, remaining);
+        }
     };
 
     res.once('close', decrement);
@@ -63,7 +86,8 @@ app.get('/stream', (req, res) => {
     const fileIdx = Number.isInteger(parsedIdx) && parsedIdx >= 0 ? parsedIdx : null;
 
     const infoHash = infoHashMatch[1].toLowerCase();
-    cleanupIdleTorrents(infoHash);
+    latestInfoHash = infoHash;
+    cleanupIdleTorrents(latestInfoHash);
 
     const existingTorrent = client.torrents.find(t => t.infoHash === infoHash);
 
@@ -82,7 +106,7 @@ app.get('/stream', (req, res) => {
 
     console.log(`Adding torrent (fileIdx=${fileIdx ?? 'auto'})...`);
 
-    client.add(magnetURI, (torrent) => {
+    client.add(magnetURI, { path: CACHE_DIR }, (torrent) => {
         torrent.on('error', (err) => {
             console.error('Torrent error:', err);
             if (!res.headersSent) {
@@ -107,7 +131,6 @@ function handleReadyTorrent(torrent, req, res, fileIdx = null) {
 
     const selectedIdx = torrent.files.indexOf(videoFile);
 
-    // Only change file selection / critical pieces when first opening or switching episodes
     if (torrent._activeFileIdx !== selectedIdx) {
         console.log(`Selected [${selectedIdx}]: ${videoFile.name} (${(videoFile.length / 1024 / 1024).toFixed(2)} MB)`);
 
@@ -261,5 +284,23 @@ app.get('/torrents', (req, res) => {
         downloadSpeed: (t.downloadSpeed / 1024 / 1024).toFixed(2) + ' MB/s'
     })));
 });
+
+export async function shutdownStreamServer() {
+    console.log('\nShutting down stream server and cleaning cache...');
+    await new Promise((resolve) => {
+        const timer = setTimeout(resolve, 3000);
+        client.destroy(() => {
+            clearTimeout(timer);
+            resolve();
+        });
+    });
+
+    try {
+        fs.rmSync(CACHE_DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+        console.log('Cache cleaned successfully.');
+    } catch (err) {
+        console.error('Failed to remove cache dir:', err.message);
+    }
+}
 
 export default app;
